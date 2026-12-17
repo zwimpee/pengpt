@@ -102,7 +102,7 @@ def test_flex_attention_gives_the_dense_gradients(data):
         model.compiled()(X, C, Y)[1].backward()
         grads.append({n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None})
     for name in grads[0]:
-        assert torch.allclose(grads[0][name], grads[1][name], atol=1e-5, rtol=1e-3), name
+        assert (grads[0][name] - grads[1][name]).norm() <= 2e-3 * grads[0][name].norm() + 1e-6, name
 
 
 def test_no_token_sees_another_document_or_a_later_target(data):

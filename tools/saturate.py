@@ -145,7 +145,7 @@ def free(*things):
 
 def line(arm):
     show = lambda v, form: "  n/a" if v is None else format(v, form)
-    return (f"{arm['name']:<46} {arm['tokens_s'] / 1e3:>8,.0f}k tokens/s {arm['ms_step']:>7.1f} ms/step  waiting for data {100 * arm['wait']:>4.1f}%  "
+    return (f"{arm['name']:<62} {arm['tokens_s'] / 1e3:>8,.0f}k tokens/s {arm['ms_step']:>7.1f} ms/step  waiting for data {100 * arm['wait']:>4.1f}%  "
             f"GPU {show(arm['gpu'], '4.0f')}%  {show(arm['watts'], '4.0f')} W  {show(arm['gb'], '4.1f')} GB  fresh batches {100 * arm['fresh']:>3.0f}%")
 
 
@@ -179,6 +179,7 @@ def main(argv=None):
         p.add_argument("--precision", type=str, default="mixed,full")
         p.add_argument("--workers", type=str, default="", help="loader processes to try; default 1 and the number of CPUs")
         p.add_argument("--echoes", type=str, default="0,64", help="replay buffers to try, in batches; 0 is none")
+        p.add_argument("--quick", action="store_true", help="time the recipe as given and nothing else")
         p.add_argument("--measure", type=int, default=30)
         p.add_argument("--warm", type=int, default=8)
         p.add_argument("--out", type=str, default="out/saturate")
@@ -196,6 +197,10 @@ def main(argv=None):
              for p in (args.precision.split(",") if cuda else ["full"])]
     data = P.create_datasets(data_cfg)
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    workers, echoes = numbers(args.workers, sorted({1, cpus})), numbers(args.echoes, [0])
+    if args.quick:
+        rows, lengths, kinds = [train_cfg.batch_size], [data_cfg.max_seq_length], [(model_cfg.flex and stream, train_cfg.mixed and cuda)]
+        workers, echoes = [train_cfg.loader_workers], [train_cfg.echo]
     name = torch.cuda.get_device_name(0) if cuda else device
     print(f"{name}, {cpus} CPUs, torch {torch.__version__}; {'stream' if stream else model_cfg.arch} model, {model_cfg.n_layer} layers, "
           f"{model_cfg.n_embd} wide", flush=True)
@@ -220,7 +225,7 @@ def main(argv=None):
             print(line(arm), flush=True)
         except Exception as error:
             arm["error"] = "out of memory" if out_of_memory(error) else f"{type(error).__name__}: {str(error).strip().splitlines()[-1][:200]}"
-            print(f"{label:<46} {arm['error']}", flush=True)
+            print(f"{label:<62} {arm['error']}", flush=True)
             rig = None
         arms.append(arm)
         return arm, rig
@@ -253,9 +258,9 @@ def main(argv=None):
         raise SystemExit("no arm ran")
     top, rig = best
     fed = []
-    for workers in numbers(args.workers, sorted({1, cpus})):
-        for echo in numbers(args.echoes, [0]):
-            arm, _ = run("with the loader", top["length"], top["flex"], top["mixed"], top["rows"], rig, workers, echo)
+    for n in workers:
+        for echo in echoes:
+            arm, _ = run("with the loader", top["length"], top["flex"], top["mixed"], top["rows"], rig, n, echo)
             fed += [arm] if "tokens_s" in arm else []
     pick = dict(batch_size=top["rows"], max_seq_length=top["length"], flex=top["flex"], mixed=top["mixed"], ceiling=top["tokens_s"])
     if fed:
