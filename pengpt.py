@@ -52,6 +52,7 @@ class DataConfig:
     vec_two: float = 0.4
     vec_pair: float = 0.3
     vec_kind: float = 0.85
+    stream: bool = False
     seed: int = 1337
 
 
@@ -67,6 +68,16 @@ class ModelConfig:
     pen_rotary: bool = False
     source_dropout: float = 0.1
     dropout: float = 0.0
+    flex: bool = True
+    lookback: str = "0"
+    qk_norm: bool = True
+    key_drop: float = 0.0
+    path_drop: float = 0.0
+    smoothing: float = 0.0
+    told_mlp: int = 0
+    ahead: int = 0
+    ahead_weight: float = 0.3
+    mup_base: int = 0
     n_sources: int = 0
     context_dim: int = 0
     context_slots: int = 0
@@ -104,6 +115,7 @@ class TrainConfig:
     graphs: bool = False
     muon_half: bool = True
     mixed: bool = True
+    average: float = 0.0
     keep: bool = False
     train_seed: int = 0
     out_dir: str = "out/default"
@@ -561,6 +573,7 @@ class Vectors:
 
 class PenDataset:
     ask = (None, None)
+    eval_rows = 300
 
     def __init__(self, bank_points, bank_texts, indices, stroke_tok, told, cfg, augment=True, seed=0, source_ids=None, weights=None,
                  sources=("",)):
@@ -629,6 +642,26 @@ class PenDataset:
         merged = iter(self.stroke_tok.encode_many([w for _, words, _ in draws for w in words]))
         items = [self.make_item(*self.join(chosen, [next(merged) for _ in words], words, rng)) for chosen, words, rng in draws]
         return tuple(torch.stack(t) for t in zip(*items))
+
+    def examples(self, n):
+        X, C, _, W = self.batch(range(n))
+        return X, C, W
+
+    def primed(self, before, i, encode):
+        st, cfg, text = self.stroke_tok, self.cfg, " ".join(self.bank_texts[j] for j in [*before, i])
+        tokens = np.concatenate([t for j in before for t in (encode(j), [st.WORD] * 2)] + [encode(i)]).astype(np.int64)
+        if len(tokens) > cfg.max_seq_length - 2 or len(text.encode()) > cfg.max_text_length:
+            return None
+        x, c, y, w = self.make_item(tokens, self.encode_text(text))
+        y[:len(tokens) - len(encode(i))] = IGNORE_INDEX
+        return x, c, y, w
+
+
+def dataset_class(cfg):
+    if cfg.stream:
+        from stream import StreamDataset
+        return StreamDataset
+    return PenDataset
 
 
 def dataset_specs(spec):
@@ -804,8 +837,8 @@ def hand_datasets(cfg, merges=None, sources=None):
     stroke_tok = stroke_tokenizer(cfg, merges)
 
     def build(ix, seed, augmented, ids=source_ids):
-        return PenDataset(bank, texts, ix, stroke_tok, told, cfg, augment=augmented, seed=seed, source_ids=ids,
-                          weights=weights, sources=sources)
+        return dataset_class(cfg)(bank, texts, ix, stroke_tok, told, cfg, augment=augmented, seed=seed, source_ids=ids,
+                                  weights=weights, sources=sources)
 
     train, test = build(train_ix, cfg.seed, cfg.augment > 0), build(test_ix, cfg.seed + 1, False)
     test.parts, test.seen = {name: build(ix, cfg.seed + 1, False) for name, ix in parts.items()}, {}
@@ -828,6 +861,7 @@ def create_datasets(cfg, merges=None, sources=None):
 def fit(model_cfg, dataset):
     model_cfg.n_sources, model_cfg.vocab_size = len(dataset.sources), dataset.stroke_tok.vocab_size
     model_cfg.block_size = dataset.cfg.max_seq_length
+    model_cfg.arch = "stream" if dataset.cfg.stream else model_cfg.arch
     for name, value in dataset.told.model_fields().items():
         setattr(model_cfg, name, value)
     return model_cfg
@@ -902,7 +936,7 @@ def pen_rotary_tables(t, pen_xy, head_dim, base=10_000, shortest=4.0, longest=51
     n = head_dim // 4
     m = (head_dim // 2 - n) // 2
     k = torch.arange(n, device=t.device).float()
-    seq = torch.outer(t.float(), base ** -(k / n)).expand(pen_xy.size(0), -1, -1)
+    seq = (t.float()[..., None] * base ** -(k / n)).expand(pen_xy.size(0), -1, -1)
     waves = 2 * torch.pi / (shortest * (longest / shortest) ** (k[:m] / max(m - 1, 1)))
     angles = torch.cat([seq, (pen_xy[..., None].float() * waves).flatten(-2)], dim=-1)[:, None]
     return angles.cos(), angles.sin()
@@ -1160,15 +1194,21 @@ def build(cfg):
     if cfg.arch == "graves":
         from graves import GravesLSTM
         return GravesLSTM(cfg)
+    if cfg.arch == "stream":
+        from stream import StreamTransformer
+        return StreamTransformer(cfg)
     return PenTransformer(cfg)
 
 
 def pen_optimizers(model, cfg):
     is_matrix = lambda n, p: p.ndim == 2 and n.startswith("blocks.")
+    scale = getattr(model, "head_lr_scale", 1.0)
     matrices = [p for n, p in model.named_parameters() if is_matrix(n, p)]
     rest = [(n, p) for n, p in model.named_parameters() if not is_matrix(n, p)]
     groups = [dict(params=[p for n, p in rest if "emb" in n], lr=cfg.embedding_lr),
-              dict(params=[p for n, p in rest if "emb" not in n])]
+              dict(params=[p for n, p in rest if "emb" not in n and not (scale != 1 and "head" in n)])]
+    if scale != 1:
+        groups.append(dict(params=[p for n, p in rest if "head" in n], lr=cfg.learning_rate * scale))
     adamw = torch.optim.AdamW(groups, lr=cfg.learning_rate, weight_decay=cfg.weight_decay, betas=(0.9, 0.99), eps=1e-8,
                               fused=True)
     return [adamw, Muon(matrices, lr=cfg.matrix_lr, half=cfg.muon_half)]
@@ -1194,7 +1234,7 @@ def attach_pen_deltas(model, stroke_tok):
 
 
 def save_checkpoint(path, model, data_config, merges=None, optimizers=None,
-                    step=None, best_loss=None, sources=None):
+                    step=None, best_loss=None, sources=None, average=None):
     checkpoint = {
         "model": model.state_dict(),
         "model_config": asdict(model.cfg),
@@ -1206,6 +1246,8 @@ def save_checkpoint(path, model, data_config, merges=None, optimizers=None,
     }
     if optimizers is not None:
         checkpoint["optimizer"] = [opt.state_dict() for opt in optimizers]
+    if average is not None:
+        checkpoint["average"] = average
     torch.save(checkpoint, path)
 
 
@@ -1243,7 +1285,7 @@ def load_for_sampling(path, device="cpu"):
     cfg, m = restore(ckpt["data_config"]), model.cfg
     tok = stroke_tokenizer(cfg, ckpt["merges"])
     told = Vectors(cfg, m.context_width, m.context_kinds) if m.context_slots else Labels(cfg)
-    return model, PenDataset([], [], [], tok, told, cfg, sources=ckpt["sources"]), cfg, ckpt
+    return model, dataset_class(cfg)([], [], [], tok, told, cfg, sources=ckpt["sources"]), cfg, ckpt
 
 
 @dataclass
@@ -1385,14 +1427,14 @@ def nll(model, batches, device):
 
 
 @torch.inference_mode()
-def evaluate(model, dataset, device, n=300):
+def evaluate(model, dataset, device):
     st = dataset.stroke_tok
     if not hasattr(dataset, "_eval"):
         tokens = [st.encode_word(dataset.bank_points[i]) for i in dataset.indices]
         told = lambda i: dataset.encode_text(dataset.told.of(i, dataset.bank_texts[i]))
         words = [dataset.make_item(t, told(i), int(dataset.source_ids[i])) for t, i in zip(tokens, dataset.indices)]
         words = by_length(tuple(torch.stack(t) for t in zip(*words)), st.PAD)
-        packed = by_length(dataset.batch(range(n)), st.PAD)
+        packed = by_length(dataset.batch(range(dataset.eval_rows)), st.PAD)
         n_tokens = sum((Y != IGNORE_INDEX).sum().item() for _, _, Y, _ in packed)
         n_moves = sum(st.moves(dataset.bank_points[i]) for i in dataset.indices)
         dataset._eval = packed, n_tokens, words, n_moves
@@ -1414,13 +1456,10 @@ def unseen_score(model, dataset, device, context=(0, 1, 3)):
             for i in group if len(group) > max(context) else []:
                 before, items = rng.choice(group[group != i], max(context), replace=False), []
                 for k in context:
-                    text = " ".join(dataset.bank_texts[j] for j in [*before[:k], i])
-                    tokens = np.concatenate([t for j in before[:k] for t in (tok[j], [st.WORD] * 2)] + [tok[i]]).astype(np.int64)
-                    if len(tokens) > cfg.max_seq_length - 2 or len(text.encode()) > cfg.max_text_length:
+                    item = dataset.primed(before[:k], i, tok.get)
+                    if item is None:
                         break
-                    x, c, y, w = dataset.make_item(tokens, dataset.encode_text(text))
-                    y[:len(tokens) - len(tok[i])] = IGNORE_INDEX
-                    items.append((x, c, y, w))
+                    items.append(item)
                 if len(items) == len(context):
                     moves += st.moves(dataset.bank_points[i])
                     for kept, item in zip(sets, items):
@@ -1435,27 +1474,18 @@ def unseen_score(model, dataset, device, context=(0, 1, 3)):
 
 @torch.inference_mode()
 def style_rank(model, dataset, device, n=16, prime=3, targets=200):
-    st, cfg, rng, tok = dataset.stroke_tok, dataset.cfg, np.random.default_rng(dataset.cfg.seed), {}
+    st, rng, tok = dataset.stroke_tok, np.random.default_rng(dataset.cfg.seed), {}
     groups = [g for g in dataset.groups if len(g) > prime]
     if len(groups) < n:
         return None
     encode = lambda i: tok.setdefault(i, st.encode_word(dataset.bank_points[i]))
-
-    def primed(before, i):
-        text = " ".join(dataset.bank_texts[j] for j in [*before, i])
-        tokens = np.concatenate([t for j in before for t in (encode(j), [st.WORD] * 2)] + [encode(i)]).astype(np.int64)
-        if len(tokens) > cfg.max_seq_length - 2 or len(text.encode()) > cfg.max_text_length:
-            return None
-        x, c, y, w = dataset.make_item(tokens, dataset.encode_text(text))
-        y[:len(tokens) - len(encode(i))] = IGNORE_INDEX
-        return x, c, y, w
 
     ranks = []
     model.eval()
     for _ in range(targets):
         own, *others = rng.choice(len(groups), n, replace=False)
         i, *same = rng.choice(groups[own], prime + 1, replace=False)
-        items = [primed(same, i)] + [primed(rng.choice(groups[g], prime, replace=False), i) for g in others]
+        items = [dataset.primed(same, i, encode)] + [dataset.primed(rng.choice(groups[g], prime, replace=False), i, encode) for g in others]
         if any(item is None for item in items):
             continue
         X, C, Y, W = (t.to(device) for t in trim(tuple(torch.stack(t) for t in zip(*items)), st.PAD))
@@ -1468,6 +1498,9 @@ def style_rank(model, dataset, device, n=16, prime=3, targets=200):
 
 @torch.inference_mode()
 def text_rank(model, dataset, device, n=16):
+    if dataset.cfg.stream:
+        from stream import text_rank
+        return text_rank(model, dataset, device, n)
     X, C, Y, W = (t.to(device) for t in trim(dataset.batch(range(n)), dataset.stroke_tok.PAD))
     model.eval()
     cost = torch.stack([F.cross_entropy(model(x.expand(n, -1), C, source=w.expand(n))[0].transpose(1, 2), y.expand(n, -1),
@@ -1477,13 +1510,13 @@ def text_rank(model, dataset, device, n=16):
 
 
 def save_progress(model, dataset, out_dir, step, showcase=(), n=6, samples=3, showcase_source=""):
-    draws = [dataset.draw(np.random.default_rng([dataset.seed, k])) for k in range(n)]
-    X, C, _, W = dataset.batch(range(n))
+    draws = [] if dataset.hand else [dataset.draw(np.random.default_rng([dataset.seed, k])) for k in range(n)]
+    X, C, W = dataset.examples(n)
     C = torch.cat([C] + [torch.from_numpy(dataset.encode_text(t))[None] for t in showcase])
     W = torch.cat([W, torch.full((len(showcase),), source_id(dataset, showcase_source))])
     st, device, rows, k, hand = dataset.stroke_tok, next(model.parameters()).device, len(C), samples + 1, dataset.hand
     out = model.generate(torch.full((rows * k, 1), st.BOS, device=device), C.repeat_interleave(k, 0).to(device),
-                         dataset.cfg.max_seq_length - 1, do_sample=(torch.arange(rows * k) % k > 0).to(device),
+                         min(dataset.cfg.max_seq_length, 1024) - 1, do_sample=(torch.arange(rows * k) % k > 0).to(device),
                          end_token=st.END, pad_token=st.PAD, source=W.repeat_interleave(k, 0).to(device),
                          generator=torch.Generator(device).manual_seed(3)).cpu().numpy()
     names = [dataset.told.tok.decode(C[i]) if hand else dataset.bank_texts[draws[i][0][0]] for i in range(n)]
@@ -1570,6 +1603,41 @@ def warm(step_model, model, batch_size, device, mixed=False, tokens=0):
     print(f"compiled {len(widths)} batch widths in {time.time() - t0:.0f}s")
 
 
+def feed(batches, device, ahead=2):
+    q = queue.Queue(maxsize=ahead)
+
+    def copy():
+        try:
+            for batch in batches:
+                q.put([t.pin_memory().to(device, non_blocking=True) for t in batch])
+        except Exception as e:
+            q.put(e)
+
+    threading.Thread(target=copy, daemon=True).start()
+    while True:
+        batch = q.get()
+        if isinstance(batch, Exception):
+            raise batch
+        yield batch
+
+
+class Average:
+
+    def __init__(self, model, decay, held=None):
+        self.params, self.decay, self.n = [p.data for p in model.parameters()], decay, 0
+        self.held = [p.clone() for p in self.params] if held is None else held
+
+    def update(self):
+        self.n += 1
+        torch._foreach_lerp_(self.held, self.params, 1 - min(self.decay, self.n / (self.n + 10)))
+
+    def swap(self):
+        for p, held in zip(self.params, self.held):
+            now = p.clone()
+            p.copy_(held)
+            held.copy_(now)
+
+
 def train(data_cfg, model_cfg, train_cfg):
     device = distribute(train_cfg)
     torch.set_float32_matmul_precision("high")
@@ -1619,9 +1687,12 @@ def train(data_cfg, model_cfg, train_cfg):
     batch_seed = data_cfg.seed + step + 10_000 * train_cfg.train_seed + 1_000_003 * RANK
     batches = infinite_batches(train_dataset, train_cfg.batch_size, seed=batch_seed, tokens=train_cfg.batch_tokens,
                                workers=train_cfg.loader_workers if device == "cuda" else 1, step=train_cfg.pad)
+    batches = feed(batches, device) if device == "cuda" else ([t.to(device) for t in batch] for batch in batches)
+    average = Average(model, train_cfg.average, ckpt and ckpt.get("average")) if train_cfg.average else None
 
     mode = "reduce-overhead" if train_cfg.graphs and device == "cuda" else None
-    step_model = torch.compile(model, mode=mode) if train_cfg.compile and device != "cpu" else model
+    compiled = getattr(model, "compiled", lambda mode: torch.compile(model, mode=mode))
+    step_model = compiled(mode) if train_cfg.compile and device != "cpu" else model
     mixed = train_cfg.mixed and device == "cuda"
     if WORLD > 1 and step_model is not model:
         warm(step_model, model, train_cfg.batch_size, device, mixed, train_cfg.batch_tokens)
@@ -1631,7 +1702,7 @@ def train(data_cfg, model_cfg, train_cfg):
     end = min(train_cfg.steps, train_cfg.stop or train_cfg.steps)
     while step < end:
         t0 = time.time()
-        X, C, Y, W = [t.to(device, non_blocking=True) for t in next(batches)]
+        X, C, Y, W = next(batches)
         t_data += time.time() - t0
         with torch.autocast("cuda", torch.bfloat16, enabled=mixed):
             _, loss = step_model(X, C, Y, W)
@@ -1650,6 +1721,8 @@ def train(data_cfg, model_cfg, train_cfg):
                     group["momentum"] = 0.85 + 0.10 * min(1.0, step / 300)
             opt.step()
         step += 1
+        if average:
+            average.update()
 
         if step % train_cfg.print_every == 0:
             ms = (time.time() - t_print) * 1000 / train_cfg.print_every
@@ -1661,6 +1734,8 @@ def train(data_cfg, model_cfg, train_cfg):
             continue
 
         t_eval = time.time()
+        if average:
+            average.swap()
         train_loss, loss_sum, n_loss = (loss_sum / max(n_loss, 1)).item(), loss_sum * 0, 0
         results = {k: evaluate(model, d, device) for k, d in test_dataset.parts.items()}
         rank = text_rank(model, test_dataset, device)
@@ -1689,9 +1764,6 @@ def train(data_cfg, model_cfg, train_cfg):
                 artifact.add_file(checkpoint_path)
                 run.log_artifact(artifact)
 
-        save_checkpoint(os.path.join(train_cfg.out_dir, "last.pt"), model,
-                        asdict(data_cfg), stroke_tok.merges,
-                        optimizers, step, best_loss, train_dataset.sources)
         if train_cfg.keep:
             save_checkpoint(os.path.join(train_cfg.out_dir, f"step_{step:06d}.pt"), model, asdict(data_cfg),
                             stroke_tok.merges, None, step, test_loss, train_dataset.sources)
@@ -1702,6 +1774,11 @@ def train(data_cfg, model_cfg, train_cfg):
             print(f"  wrote {path}")
             if run:
                 run.log({"progress": wandb.Image(path), "step": step})
+        if average:
+            average.swap()
+        save_checkpoint(os.path.join(train_cfg.out_dir, "last.pt"), model,
+                        asdict(data_cfg), stroke_tok.merges,
+                        optimizers, step, best_loss, train_dataset.sources, average and average.held)
         t_evals += time.time() - t_eval
         total = time.time() - t_start
         print(f"step {step} | train loss {train_loss:.4f} | test loss {test_loss:.4f}"
@@ -1801,8 +1878,8 @@ def unseen_command(args):
             print(f"{path}: every writer was in training")
             continue
         rows = rows[np.random.default_rng(cfg.seed).permutation(len(rows))[:args.n]]
-        build = lambda ix, seed, augmented, ids: PenDataset(Bank(data, False), texts, ix, dataset.stroke_tok, dataset.told,
-                                                            cfg, augment=False, source_ids=ids)
+        build = lambda ix, seed, augmented, ids: type(dataset)(Bank(data, False), texts, ix, dataset.stroke_tok, dataset.told,
+                                                               cfg, augment=False, source_ids=ids)
         held = by_writer(build, rows, data)
         alone, one, three = unseen_score(model, held, device)
         print(f"{path}: {len(rows)} words from {len(held.groups)} writers the model never saw: "
@@ -1912,4 +1989,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.modules["pengpt"] = sys.modules["__main__"]
     main()
