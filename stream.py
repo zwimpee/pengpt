@@ -248,7 +248,7 @@ class StreamTransformer(nn.Module):
         if flex is None:
             flex = self.cfg.flex and self.training and idx.is_cuda and T % BLOCK == 0
         if not flex:
-            facts["order"] = torch.arange(T, device=idx.device).expand(len(idx), -1)
+            facts["order"] = torch.arange(T, device=idx.device, dtype=torch.int32).expand(len(idx), -1)
         made = {n: flex_mask(facts, n) if flex else dense_mask(facts, facts, n) for n in set(self.lookback)}
         return [made[n] for n in self.lookback]
 

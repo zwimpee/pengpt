@@ -87,7 +87,7 @@ def main():
         results[name], texts = score(path, ks, args.n, args.bend, device)
         assert words in (None, texts), "the checkpoints hold out different words"
         words = texts
-        print(f"{name:<12}" + "  ".join(f"after {k}: {r['score']:.4f} ({r['score'] - r['alone']:+.4f}, {r['n']} words)" for k, r in results[name].items()),
+        print(f"{name:<14}" + "  ".join(f"after {k}: {r['score']:.4f} ({r['score'] - r['alone']:+.4f}, {r['n']} words)" for k, r in results[name].items()),
               flush=True)
     json.dump(results, open(os.path.join(args.out, "context.json"), "w"), indent=1)
     plot(results, os.path.join(args.out, "context.png"), args.bend)

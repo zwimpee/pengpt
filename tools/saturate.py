@@ -176,7 +176,7 @@ def main(argv=None):
                                                             "or adds under 5%%. Default: the batch size, twice and four times it")
         p.add_argument("--lengths", type=str, default="", help="row lengths to try (the stream model only)")
         p.add_argument("--attention", type=str, default="flex,dense", help="the stream model only")
-        p.add_argument("--precision", type=str, default="mixed,full")
+        p.add_argument("--precision", type=str, default="mixed,full", help="mixed is bf16 in the model and in Muon; full is float32 in both")
         p.add_argument("--workers", type=str, default="", help="loader processes to try; default 1 and the number of CPUs")
         p.add_argument("--echoes", type=str, default="0,64", help="replay buffers to try, in batches; 0 is none")
         p.add_argument("--quick", action="store_true", help="time the recipe as given and nothing else")
@@ -216,7 +216,7 @@ def main(argv=None):
                     torch.compiler.reset()
                 train = copy.copy(data[0])
                 train.cfg = replace(train.cfg, max_seq_length=length)
-                rig = Rig((train, data[1], data[2]), replace(model_cfg, flex=flex), replace(train_cfg, mixed=mixed), device)
+                rig = Rig((train, data[1], data[2]), replace(model_cfg, flex=flex), replace(train_cfg, mixed=mixed, muon_half=mixed and train_cfg.muon_half), device)
             t0 = time.time()
             source = rig.batches(n, workers, echo) if workers else None
             held = None if workers else rig.pool(n, 8)
