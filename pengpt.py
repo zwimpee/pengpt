@@ -116,6 +116,7 @@ class TrainConfig:
     muon_half: bool = True
     mixed: bool = True
     average: float = 0.0
+    echo: int = 0
     keep: bool = False
     train_seed: int = 0
     out_dir: str = "out/default"
@@ -1202,7 +1203,7 @@ def build(cfg):
 
 def pen_optimizers(model, cfg):
     is_matrix = lambda n, p: p.ndim == 2 and n.startswith("blocks.")
-    scale = getattr(model, "head_lr_scale", 1.0)
+    scale = model.cfg.mup_base / model.cfg.n_embd if model.cfg.mup_base else 1.0
     matrices = [p for n, p in model.named_parameters() if is_matrix(n, p)]
     rest = [(n, p) for n, p in model.named_parameters() if not is_matrix(n, p)]
     groups = [dict(params=[p for n, p in rest if "emb" in n], lr=cfg.embedding_lr),
@@ -1621,6 +1622,37 @@ def feed(batches, device, ahead=2):
         yield batch
 
 
+class Echo:
+
+    def __init__(self, batches, size, seed=0):
+        self.held, self.size, self.fresh, self.new, self.given, self.rng = [], size, queue.Queue(maxsize=4), 0, 0, np.random.default_rng(seed)
+        threading.Thread(target=self.fill, args=(batches,), daemon=True).start()
+
+    def fill(self, batches):
+        try:
+            for batch in batches:
+                self.fresh.put(batch)
+        except Exception as e:
+            self.fresh.put(e)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.given += 1
+        if self.held and self.fresh.empty():
+            return self.held[self.rng.integers(len(self.held))]
+        batch = self.fresh.get()
+        if isinstance(batch, Exception):
+            raise batch
+        self.new += 1
+        if len(self.held) < self.size:
+            self.held.append(batch)
+        else:
+            self.held[self.rng.integers(self.size)] = batch
+        return batch
+
+
 class Average:
 
     def __init__(self, model, decay, held=None):
@@ -1687,6 +1719,7 @@ def train(data_cfg, model_cfg, train_cfg):
     batch_seed = data_cfg.seed + step + 10_000 * train_cfg.train_seed + 1_000_003 * RANK
     batches = infinite_batches(train_dataset, train_cfg.batch_size, seed=batch_seed, tokens=train_cfg.batch_tokens,
                                workers=train_cfg.loader_workers if device == "cuda" else 1, step=train_cfg.pad)
+    batches = Echo(batches, train_cfg.echo, batch_seed) if train_cfg.echo else batches
     batches = feed(batches, device) if device == "cuda" else ([t.to(device) for t in batch] for batch in batches)
     average = Average(model, train_cfg.average, ckpt and ckpt.get("average")) if train_cfg.average else None
 

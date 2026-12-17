@@ -145,7 +145,7 @@ class StreamDataset(PenDataset):
     def primed(self, before, i, encode, length=None):
         words = [(self.bank_texts[j], encode(j)) for j in [*before, i]]
         made = self.document(words, aim=len(before))
-        length = length or min(self.cfg.max_seq_length, 1024)
+        length = length or self.cfg.max_seq_length
         return self.row([(made, 0)], length) if len(made[0]) <= length + 1 else None
 
 
@@ -218,7 +218,6 @@ class StreamTransformer(nn.Module):
         self.x0_scale = nn.Parameter(torch.zeros(cfg.n_layer))
         self.head = nn.Linear(cfg.n_embd, self.n_vocab, bias=False)
         self.ahead = nn.ModuleList(nn.Linear(cfg.n_embd, self.n_vocab, bias=False) for _ in range(cfg.ahead))
-        self.head_lr_scale = cfg.mup_base / cfg.n_embd if cfg.mup_base else 1.0
         self.register_buffer("pen_deltas", torch.zeros(cfg.vocab_size, 2, dtype=torch.long))
         self.init_weights()
         print(f"StreamTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
