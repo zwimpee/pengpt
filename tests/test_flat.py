@@ -83,6 +83,18 @@ def test_the_block_table_for_flex_agrees_with_the_rule_token_by_token(data, look
             assert (full | listed | ~tiles.any(-1).any(2)).all() and not (full & listed).any()
 
 
+def test_unpinned_prompt_sees_both_ends_across_three_tiles():
+    order = torch.arange(4 * BLOCK)[None]
+    block = ((order >= 240) & (order < 436)).int()
+    facts = dict(doc=torch.zeros_like(block), block=block, pinned=order == 0)
+    timed = dict(facts, order=order)
+    for lookback in (1, 64, 129, 130):
+        dense = dense_mask(timed, timed, lookback)
+        needed = dense.view(1, 1, 4, BLOCK, 4, BLOCK).any(-1).any(3)
+        listed = flex_mask(facts, lookback).to_dense().bool()
+        assert (listed | ~needed).all()
+
+
 def test_compiled_wrapper_trims_context_before_building_masks(data, monkeypatch):
     dataset, _, st = data
     doc = dataset.document([("bee", st.encode_word(dataset.bank_points[0]))])

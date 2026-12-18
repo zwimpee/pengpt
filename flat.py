@@ -48,7 +48,9 @@ def flex_mask(facts, lookback=0):
     if "kept" in facts:
         every = every & tiles["kept"].all(-1)[:, None]
     last, first = tiles["block"][:, :, -1:], tiles["block"][:, None, :, 0]
-    some, full = share & (some | ((gap < 0) & (last > 0) & (last == first))), whole & every
+    # A prompt crossing tile boundaries stays bidirectional even beyond the lookback.
+    across = (gap < 0) & (last > 0) & (last == first)
+    some, full = share & (some | across | across.transpose(-1, -2)), whole & every
     some = some & ~full
     count, where = (lambda m: m.sum(-1)[:, None].int()), (lambda m: m.int().argsort(dim=-1, descending=True, stable=True)[:, None].int())
     return BlockMask.from_kv_blocks(count(some), where(some), count(full), where(full), BLOCK_SIZE=BLOCK, mask_mod=rule)
