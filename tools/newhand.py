@@ -1,4 +1,5 @@
 import argparse
+import itertools
 import json
 import math
 import os
@@ -15,22 +16,23 @@ sys.path.insert(0, ".")
 import pengpt as P
 
 
-def hands(texts, writers, part, st, bank, most, scored, seed, limit):
+def hands(texts, writers, part, st, bank, most, scored, seed, limit, threes, room):
     rng, by, out, tokens = np.random.default_rng(seed), {}, [], {}
     for i, (w, k) in enumerate(zip(writers, part)):
         if w is not None:
             by.setdefault((k, w), []).append(i)
     names = sorted(key for key, rows in by.items() if len(rows) >= most + scored)
+    fits = lambda i: len(tokens[i] if i in tokens else tokens.setdefault(i, st.encode_word(bank[i]))) <= room
     for j in rng.permutation(len(names)):
         rows = [int(i) for i in rng.permutation(by[names[j]])]
         brief = [i for i in rows if len(texts[i].encode()) <= 9]
-        tokens.update(zip(brief, st.encode_many([bank[i] for i in brief])))
+        tokens.update(zip(brief, st.encode_many([bank[i] for i in brief]) if brief else []))
         short = [i for i in brief if len(tokens[i]) <= 56]
-        if len(short) >= scored + 3:
-            held, first = short[:scored], short[scored:scored + 3]
-            out.append(dict(part=names[j][0], writer=str(names[j][1]), scored=held,
-                            words=first + [i for i in rows if i not in held and i not in first][:most - 3]))
-        if len(out) == limit:
+        held, first = short[:scored], short[scored:scored + 3]
+        words = first + list(itertools.islice((i for i in rows if i not in held and i not in first and fits(i)), max(most - 3, 0)))
+        if len(first) == 3 and len(words) >= most:
+            out.append(dict(part=names[j][0], writer=str(names[j][1]), scored=held, short=short[scored:scored + 3 * (threes or 1)], words=words))
+        if out and len(out) == limit:
             break
     return sorted(out, key=lambda h: h["part"]), tokens
 
@@ -51,6 +53,14 @@ def nats(model, vectors, batch):
     x, c, mask, rotary, y, who = batch
     logits = model.logits(x, torch.cat([P.rms_norm(vectors)[who][:, None], c], 1), mask, rotary)
     return F.cross_entropy(logits.transpose(1, 2).float(), y, ignore_index=P.IGNORE_INDEX, reduction="none").sum(1), who
+
+
+@torch.no_grad()
+def tokenwise(model, vectors, batches):
+    for x, c, mask, rotary, y, who in batches:
+        logits = model.logits(x, torch.cat([P.rms_norm(vectors)[who][:, None], c], 1), mask, rotary)
+        each = F.cross_entropy(logits.transpose(1, 2).float(), y, ignore_index=P.IGNORE_INDEX, reduction="none")
+        yield from ((int(f), row[keep]) for f, row, keep in zip(who, each, y != P.IGNORE_INDEX))
 
 
 @torch.no_grad()
@@ -79,7 +89,7 @@ def fit(model, batches, start, steps, rate, prior=None):
     for *_, y, who in batches:
         tokens.index_add_(0, who, (y != P.IGNORE_INDEX).sum(1).float())
     free = (start.clone() if prior is None else torch.zeros(n, len(prior), device=device)).requires_grad_(True)
-    vectors = (lambda: free) if prior is None else (lambda: P.rms_norm(start) + free @ prior)
+    vectors = (lambda: free) if prior is None else (lambda: start + free @ prior)
     opt = torch.optim.Adam([free], lr=rate)
     for step in range(steps):
         opt.zero_grad()
@@ -129,7 +139,11 @@ def main():
     p.add_argument("--prior_steps", type=int, default=100, help="Adam steps of a fit under a prior")
     p.add_argument("--prior_rate", type=float, default=0.2)
     p.add_argument("--spread", type=float, default=1.0, help="width of the prior, in units of the spread of the trained writers")
+    p.add_argument("--centre", default="null", choices=("null", "mean"), help="where the prior is centred: on the no-writer vector, or on the "
+                                                                              "mean of the trained writers' vectors")
     p.add_argument("--lookup", action="store_true", help="also score the trained writer whose vector fits a new writer's words best")
+    p.add_argument("--threes", type=int, default=0, help="also read three of a writer's words this many times over, different words each "
+                                                         "time, and average what the readings predict")
     p.add_argument("--show", type=int, default=0, help="write the same words in this many of the new hands, to newhand_ink.png")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default="auto")
@@ -138,14 +152,16 @@ def main():
     device, ks, paths = P.resolve_device(args.device), [int(k) for k in args.words.split(",")], [q.strip() for q in args.dataset.split(",")]
     model, ckpt = P.load_checkpoint(args.checkpoint, device)
     model.eval().requires_grad_(False)
+    assert not model.cfg.pen_rotary, "this tool builds the plain rotary tables"
     cfg, seen = P.restore(ckpt["data_config"]), set(ckpt["sources"])
     st, data = P.stroke_tokenizer(cfg, ckpt["merges"]), P.Strokes(*paths)
     bank, texts, writers, part = P.Bank(data, False), [], [], []
     for k, f in enumerate(data.files):
         t, w, good = P.words_of(f, cfg)
+        print(f"{P.name_of(paths[k])}: {len(set(w) - seen)} of {len(set(w))} writers are new to the checkpoint", flush=True)
         texts, writers, part = texts + t, writers + [x if g and x not in seen else None for x, g in zip(w, good)], part + [k] * len(t)
     ds = P.PenDataset(bank, texts, [], st, P.Labels(cfg), cfg, augment=False, sources=ckpt["sources"])
-    people, tokens = hands(texts, writers, part, st, bank, max(ks), args.scored, args.seed, args.writers)
+    people, tokens = hands(texts, writers, part, st, bank, max(ks), args.scored, args.seed, args.writers, args.threes, cfg.max_seq_length - 2)
     n, most, block = len(people), max(ks), {}
     for w, h in enumerate(people):
         block.setdefault(h["part"], []).append(w)
@@ -157,32 +173,39 @@ def main():
     one = lambda i: ds.make_item(encode(i), ds.encode_text(texts[i]))
     rows = lambda pick: ready(model, st, *zip(*[(item, w) for w, h in enumerate(people) for item in pick(w, h)]), device)
     table = model.source_emb.weight
-    null, known = table[:1].expand(n, -1), P.rms_norm(table[1:])
+    null, home, known = table[:1].expand(n, -1), P.rms_norm(table[:1]), P.rms_norm(table[1:])
     directions = torch.linalg.svd(known - known.mean(0), full_matrices=False)
-    prior = args.spread * directions.S[:, None] / (len(known) - 1) ** 0.5 * directions.Vh
+    unit = directions.S[:, None] / (len(known) - 1) ** 0.5 * directions.Vh
+    prior, centre = args.spread * unit, (home if args.centre == "null" else known.mean(0, keepdim=True)).expand(n, -1)
     priors = {"table prior": prior, "round prior": torch.eye(prior.shape[1], device=device) * prior.square().sum(1).mean().sqrt()}
+    far = lambda v: float(torch.linalg.solve(unit.T, (P.rms_norm(v) - home).T).norm(dim=0).mean())
     moves = np.array([sum(st.moves(bank[i]) for i in h["scored"]) for h in people], float)
     plain = rows(lambda w, h: [one(i) for i in h["scored"]])
     primed = {k: rows(lambda w, h: [ds.primed(h["words"][:k], i, encode) for i in h["scored"]]) for k in (1, 3)}
     score = {"alone": cost(model, null, plain), **{f"read {k}": cost(model, null, primed[k]) for k in primed}}
-    vectors, own_words, mean = {}, {}, lambda v: v.sum() / moves.sum()
+    if args.centre == "mean":
+        score["the trained writers' mean vector"] = cost(model, centre, plain)
+    vectors, own_words, fitted_moves, distance, mean = {}, {}, {}, {}, lambda v: v.sum() / moves.sum()
     for k in ks:
         own = rows(lambda w, h: [one(i) for i in h["words"][:k]])
         vectors[k] = fit(model, own, null, args.steps, args.rate)
         score[f"fitted {k}"] = cost(model, vectors[k], plain)
         for name, shape in priors.items():
-            vectors[k, name] = fit(model, own, null, args.prior_steps, args.prior_rate, shape)
+            vectors[k, name] = fit(model, own, centre, args.prior_steps, args.prior_rate, shape)
             score[f"fitted {k}, {name}"] = cost(model, vectors[k, name], plain)
         if args.lookup:
             score[f"nearest trained writer, by {k}"] = cost(model, nearest(model, known, own, n), plain)
-        steps = sum(st.moves(bank[i]) for h in people for i in h["words"][:k])
-        own_words[k] = [float(cost(model, v, own).sum() / steps) for v in (null, vectors[k], vectors[k, "table prior"])]
+        steps, both = sum(st.moves(bank[i]) for h in people for i in h["words"][:k]), (vectors[k], vectors[k, "table prior"])
+        fitted_moves[k], distance[k] = steps / n, [far(v) for v in both]
+        own_words[k] = [float(cost(model, v, own).sum() / steps) for v in (null, *both)]
         if k >= 3:
             score[f"fitted {k}, table prior + read 3"] = cost(model, vectors[k, "table prior"], primed[3])
         print(f"{k} words: alone {mean(score['alone']):.4f}, fitted {mean(score[f'fitted {k}']):.4f}, "
               + ", ".join(f"{name} {mean(score[f'fitted {k}, {name}']):.4f}" for name in priors), flush=True)
-    mixed = fit(model, rows(lambda w, h: [one(people[o]["words"][j]) for j in range(most) for o in [other(w, 1 + j)] if o != w]),
-                null, args.steps, args.rate)
+    spare, strangers = lambda w, j: people[other(w, 1 + j % (len(place[w][0]) - 1))]["words"][j], f"fitted {most}, other writers' words"
+    others = rows(lambda w, h: [one(spare(w, j)) for j in range(most)])
+    mixed = {strangers: fit(model, others, null, args.steps, args.rate),
+             strangers + ", table prior": fit(model, others, centre, args.prior_steps, args.prior_rate, prior)}
     if args.lookup:
         score["best trained writer, in hindsight"] = cost(model, nearest(model, known, plain, n), plain)
     turn = lambda j: torch.tensor([other(w, j) for w in range(n)], device=device)
@@ -193,33 +216,53 @@ def main():
     swap["read 3"] = np.stack([cost(model, null, rows(theirs(j))) for j in range(1, among)])
     rank = {name: 1 + (v < score[name]).sum(0) for name, v in swap.items()}
     score.update({"read 3 of another writer's": swap["read 3"].mean(0), f"fitted {most}, another writer's": swap[f"fitted {most}"].mean(0),
-                  f"fitted {most}, {most} other writers": cost(model, mixed, plain),
+                  best + ", another writer's": swap[best].mean(0), **{name: cost(model, v, plain) for name, v in mixed.items()},
                   f"fitted {most} + read 3": cost(model, vectors[most], primed[3])})
+    flat, pooled = [(w, i) for w, h in enumerate(people) for i in h["scored"]], []
+    if args.threes:
+        heard, threes = [[] for _ in flat], [len(h["short"]) // 3 for h in people]
+        for r in range(max(threes)):
+            some = [(ds.primed(people[w]["short"][3 * r:3 * r + 3], i, encode), f) for f, (w, i) in enumerate(flat) if r < threes[w]]
+            for f, each in tokenwise(model, table[:1].expand(len(flat), -1), ready(model, st, *zip(*some), device)):
+                heard[f].append(each)
+        average = lambda t: math.log(len(t)) - torch.logsumexp(-t, 0)
+        typical, pool = f"read 3, mean of {args.threes} threes", f"read 3, {args.threes} threes pooled"
+        pooled = [typical, pool, f"fitted to those {3 * args.threes}, table prior"]
+        for name, of in [(typical, lambda t: t.sum(1).mean()), (pool, lambda t: average(t).sum())]:
+            score[name] = np.zeros(n)
+            np.add.at(score[name], [w for w, _ in flat], [float(of(torch.stack(t))) for t in heard])
+        those = rows(lambda w, h: [one(i) for i in h["short"][:3 * threes[w]]])
+        same = fit(model, those, centre, args.prior_steps, args.prior_rate, prior)
+        score.update({pooled[2]: cost(model, same, plain), pooled[2] + " + read 3": cost(model, same, primed[3])})
     draws = np.random.default_rng(args.seed).integers(0, n, (4000, n))
     boot = lambda v: v[draws].sum(1) / moves[draws].sum(1)
     span = lambda v: "%+.4f to %+.4f" % tuple(np.quantile(v, [0.025, 0.975]))
     lines = [f"| {n} writers, {args.scored} words each | Nats a pen move | Gain over alone | 95% of writer resamples |", "|---|---|---|---|"]
     lines += [f"| {name} | {mean(v):.4f} | {mean(score['alone']) - mean(v):+.4f} | {span(boot(score['alone']) - boot(v))} |"
               for name, v in score.items()]
-    pairs = [("fitted 3", "read 3"), ("fitted 1", "fitted 1, table prior"), ("fitted 3", "fitted 3, table prior"),
-             ("fitted 8", "fitted 8, table prior"), (f"fitted {most}", best), ("fitted 3, round prior", "fitted 3, table prior"),
-             ("fitted 3, table prior", "read 3"), ("read 3", "fitted 3, table prior + read 3"), ("read 3", "fitted 8, table prior"),
-             ("read 3", f"fitted {most}"), ("read 3", best),
-             ("read 3", best + " + read 3"), (best, best + " + read 3"), (f"fitted {most}, {most} other writers", f"fitted {most}")]
+    grid = [("fitted {k}", "fitted {k}, table prior"), ("fitted {k}, round prior", "fitted {k}, table prior"), ("read 3", "fitted {k}"),
+            ("read 3", "fitted {k}, table prior"), ("fitted {k}, table prior", "fitted {k}, table prior + read 3")]
+    beat = lambda a, b: f"{mean(score[a]) - mean(score[b]):+.4f} ({span(boot(score[a]) - boot(score[b]))})" if a in score and b in score else ""
+    lines += ["", "| Words fitted (k): second beats first by | " + " | ".join(f"{a} → {b}".format(k="k") for a, b in grid) + " |",
+              "|---|" + "---|" * len(grid)]
+    lines += [f"| {k} | " + " | ".join(beat(a.format(k=k), b.format(k=k)) for a, b in grid) + " |" for k in ks]
+    pairs = [("read 1", "read 3"), ("read 3", "fitted 3, table prior + read 3"), ("read 3", best + " + read 3"),
+             *[(name, f"fitted {most}" + name[len(strangers):]) for name in mixed],
+             *[("read 3", name) for name in pooled[:2]], *[(name, pooled[2]) for name in pooled[1:2]],
+             *[(name, name + " + read 3") for name in pooled[2:]]]
     lines += ["", "| Second beats first by | Nats a pen move | 95% of writer resamples |", "|---|---|---|"]
     lines += [f"| {a} → {b} | {mean(score[a]) - mean(score[b]):+.4f} | {span(boot(score[a]) - boot(score[b]))} |"
               for a, b in dict.fromkeys(pairs) if a in score and b in score]
-    lines += ["", "| Words fitted | Those words: no writer | fitted | fitted, table prior | Held-out words: no writer | fitted "
-              "| fitted, table prior |", "|---|---|---|---|---|---|---|"]
+    lines += ["", "| Words fitted | Pen moves fitted, a writer | Those words: no writer | fitted | fitted, table prior | Held-out words: no writer "
+              "| fitted | fitted, table prior | Distance from no writer: fitted | fitted, table prior |", "|---|" + "---|" * 9]
     for k in ks:
         held = [mean(score[c]) for c in ("alone", f"fitted {k}", f"fitted {k}, table prior")]
-        lines.append(f"| {k} | " + " | ".join(f"{v:.4f}" for v in own_words[k] + held) + " |")
-    shown = [c for c in dict.fromkeys(("alone", "read 3", "fitted 3", "fitted 3, table prior", f"fitted {most}",
-                                       f"fitted {most}, {most} other writers")) if c in score]
+        cells = [f"{fitted_moves[k]:.0f}"] + [f"{v:.4f}" for v in own_words[k] + held] + [f"{d:.1f}" for d in distance[k]]
+        lines.append(f"| {k} | " + " | ".join(cells) + " |")
+    shown = [c for c in dict.fromkeys(("alone", "read 3", "fitted 3", "fitted 3, table prior", f"fitted {most}", best, strangers)) if c in score]
     lines += ["", "| By file | Writers | " + " | ".join(shown) + " |", "|---|---|" + "---|" * len(shown)]
     for k, b in sorted(block.items()):
         lines.append(f"| {P.name_of(paths[k])} | {len(b)} | " + " | ".join(f"{score[c][b].sum() / moves[b].sum():.4f}" for c in shown) + " |")
-    flat = [(w, i) for w, h in enumerate(people) for i in h["scored"]]
     each, owner = ready(model, st, [one(i) for _, i in flat], list(range(len(flat))), device), torch.tensor([w for w, _ in flat], device=device)
     steps = np.array([st.moves(bank[i]) for _, i in flat], float)
     met = np.array([texts[i] in {texts[j] for j in people[w]["words"]} for w, i in flat])
@@ -228,22 +271,37 @@ def main():
     lines += [f"| {name} | {pick.sum()} | {a[pick].sum() / steps[pick].sum():.4f} | {b[pick].sum() / steps[pick].sum():.4f} | "
               f"{(a[pick].sum() - b[pick].sum()) / steps[pick].sum():+.4f} |"
               for name, pick in [(f"is among the {most} words fitted", met), ("is not among them", ~met)] if pick.any()]
-    note = [f"Writers the checkpoint never saw. Read k: k of the writer's words earlier in the row. Fitted k: one new writer vector fitted to "
-            f"k of the writer's words by {args.steps} steps of Adam at {args.rate:g} from the no-writer vector, every other weight frozen, then "
-            f"scored with no earlier words. Table prior: the same words, but the vector is the no-writer vector plus the directions in which "
-            f"the {len(known):,} trained writers differ, each weight under a unit Gaussian in units of their spread there; round prior: the "
-            f"same total spread, equal in every direction. The words fitted for 1 and 3 are the words read. Another writer's: the mean over "
-            f"the words or vectors of {among - 1} other writers of the same file; other writers: a vector fitted to one word from each of {most} of "
-            f"them.", f"Nearest trained writer, by k: the vector, of the {len(known):,} trained, that gives the writer's k words the fewest "
+    reads = ""
+    if args.threes:
+        fewer = f" ({sum(t < args.threes for t in threes)} writers have fewer short words and use fewer threes, {min(threes)} at the least)"
+        reads = (f"Read 3, mean of {args.threes} threes: a held-out word is read {args.threes} times over, each time after three other "
+                 f"short words of the writer (the first three are the words of read 3), and the row is the mean of the {args.threes} scores, "
+                 f"which is what a three picked at random is worth; pooled: the {args.threes} readings' predictions are averaged at every token "
+                 f"and the average is scored, which takes {args.threes} passes of the model a token; fitted to those {3 * args.threes}: one "
+                 f"vector fitted under the table prior to the same words, scored with no earlier words"
+                 + fewer * (min(threes) < args.threes) + ".")
+    where = "the no-writer vector" if args.centre == "null" else "the mean of the trained writers' vectors"
+    note = [f"Writers the checkpoint never saw; every row scores the same {args.scored} held-out words of each. Read k: k of the writer's other "
+            f"words earlier in the row. Fitted k: one new writer vector fitted to k of the writer's other words by {args.steps} steps of Adam at "
+            f"{args.rate:g} from the no-writer vector, every other weight frozen, then scored with no earlier words. Table prior: the same words, "
+            f"but the vector is {where} plus the directions in which the {len(known):,} trained writers differ, each weight under a unit "
+            f"Gaussian in units of their spread there" + f" times {args.spread:g}" * (args.spread != 1) + f", fitted by {args.prior_steps} steps "
+            f"of Adam at a rate falling from {args.prior_rate:g} to zero; round prior: the same total spread, equal in every direction. The words "
+            f"fitted for 1 and 3 are the words read. Another writer's: the mean over the words or vectors of {among - 1} other writers of the "
+            f"same file. Other writers' words: a vector fitted to {most} words spread evenly over the other writers of the same file. Distance: "
+            f"how far a fitted vector is from the no-writer vector, as the model sees both, in units of the trained writers' spread in each "
+            f"direction; the trained writers' own vectors are {far(table[1:]):.1f} away.", reads,
+            f"Nearest trained writer, by k: the vector, of the {len(known):,} trained, that gives the writer's k words the fewest "
             f"nats; in hindsight: the one that gives the held-out words themselves the fewest." * args.lookup,
-            f"Style rank: where a writer's own words or vector stand, on the writer's held-out words, among those of {among - 1} other "
-            f"writers of the same file (1 is best, {(among + 1) / 2:g} is chance): "
+            f"Style rank: where a writer's own words or vector stand, on the writer's {args.scored} held-out words taken together, among those "
+            f"of {among - 1} other writers of the same file (1 is best, {(among + 1) / 2:g} is chance; the paper ranks one word at a time): "
             + "; ".join(f"{name} {r.mean():.2f}, first {np.mean(r == 1):.0%} of the time" for name, r in rank.items()) + "."]
     text = "\n".join(lines) + "\n\n" + " ".join(filter(None, note)) + "\n"
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.out, "newhand.md"), "w") as f:
         f.write(text)
     json.dump({"file": [P.name_of(paths[h["part"]]) for h in people], "moves": moves.tolist(), "own_words": own_words,
+               "fitted_moves": fitted_moves, "distance": distance,
                "rank": {k: v.tolist() for k, v in rank.items()}, "nats": {k: v.tolist() for k, v in score.items()}},
               open(os.path.join(args.out, "newhand.json"), "w"))
     fig, ax = plt.subplots(figsize=(6, 3.6))
@@ -254,8 +312,8 @@ def main():
                                     ("fitted, writer table as prior", [f"fitted {k}, table prior" for k in ks], ks, "C3"),
                                     ("the same, and 3 words read", [f"fitted {k}, table prior + read 3" for k in ks if k >= 3],
                                      [k for k in ks if k >= 3], "C2")]:
-        g = np.array([gain(name) for name in names])
-        ax.errorbar(at, g[:, 0], [g[:, 0] - g[:, 1], g[:, 2] - g[:, 0]], color=color, marker="o", ms=4, lw=1.2, capsize=2, label=label)
+        g = np.array([gain(name) for name in names]).reshape(-1, 3)
+        ax.errorbar(at, g[:, 0], np.abs([g[:, 0] - g[:, 1], g[:, 2] - g[:, 0]]), color=color, marker="o", ms=4, lw=1.2, capsize=2, label=label)
     ax.axhline(0, color="0.6", lw=0.8)
     ax.set_xscale("log")
     ax.set_xticks(ks, [str(k) for k in ks])
