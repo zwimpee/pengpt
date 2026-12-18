@@ -142,6 +142,8 @@ def main():
     p.add_argument("--centre", default="null", choices=("null", "mean"), help="where the prior is centred: on the no-writer vector, or on the "
                                                                               "mean of the trained writers' vectors, at the length the model "
                                                                               "gives every vector in the writer slot")
+    p.add_argument("--turn", action="store_true", help="also fit under the table prior's widths on directions turned at random: the widths "
+                                                       "are the table's and the directions are not")
     p.add_argument("--lookup", action="store_true", help="also score the trained writer whose vector fits a new writer's words best")
     p.add_argument("--threes", default="", help="also read three of a writer's words several times over, different words each time, and "
                                                 "average what the first r readings predict, for each r in this comma-separated list")
@@ -181,6 +183,9 @@ def main():
     unit = directions.S[:, None] / (len(known) - 1) ** 0.5 * directions.Vh
     prior, centre = args.spread * unit, (home if args.centre == "null" else P.rms_norm(known.mean(0, keepdim=True))).expand(n, -1)
     priors = {"table prior": prior, "round prior": torch.eye(prior.shape[1], device=device) * prior.square().sum(1).mean().sqrt()}
+    if args.turn:
+        turn = torch.linalg.qr(torch.randn(prior.shape[1], prior.shape[1], generator=torch.Generator().manual_seed(args.seed)))[0]
+        priors["turned prior"] = prior @ turn.to(prior)
     far = lambda v: float(torch.linalg.solve(unit.T, (P.rms_norm(v) - home).T).norm(dim=0).mean())
     moves = np.array([sum(st.moves(bank[i]) for i in h["scored"]) for h in people], float)
     plain = rows(lambda w, h: [one(i) for i in h["scored"]])
@@ -236,8 +241,9 @@ def main():
             pool, same = f"read 3, {r} threes pooled", f"fitted to those {3 * r}, table prior"
             those = rows(lambda w, h: [one(i) for i in h["short"][:3 * min(r, threes[w])]])
             vector = fit(model, those, centre, args.prior_steps, args.prior_rate, prior)
-            score.update({pool: a_writer(lambda t: average(t[:r]).sum()), same: cost(model, vector, plain)})
-            reading += [("read 3", pool), (pool, same)]
+            score.update({pool: a_writer(lambda t: average(t[:r]).sum()), pool + " by word": a_writer(lambda t: average(t[:r].sum(1, True)).sum()),
+                          same: cost(model, vector, plain)})
+            reading += [("read 3", pool), (pool, pool + " by word"), (pool, same)]
         score[same + " + read 3"] = cost(model, vector, primed[3])
         reading.append((same, same + " + read 3"))
     draws = np.random.default_rng(args.seed).integers(0, n, (4000, n))
@@ -246,7 +252,8 @@ def main():
     lines = [f"| {n} writers, {args.scored} words each | Nats a pen move | Gain over alone | 95% of writer resamples |", "|---|---|---|---|"]
     lines += [f"| {name} | {mean(v):.4f} | {mean(score['alone']) - mean(v):+.4f} | {span(boot(score['alone']) - boot(v))} |"
               for name, v in score.items()]
-    grid = [("fitted {k}", "fitted {k}, table prior"), ("fitted {k}, round prior", "fitted {k}, table prior"), ("read 3", "fitted {k}"),
+    grid = [("fitted {k}", "fitted {k}, table prior"), ("fitted {k}, round prior", "fitted {k}, table prior"),
+            *[("fitted {k}, turned prior", "fitted {k}, table prior")] * args.turn, ("read 3", "fitted {k}"),
             ("read 3", "fitted {k}, table prior"), ("fitted {k}, table prior", "fitted {k}, table prior + read 3")]
     beat = lambda a, b: f"{mean(score[a]) - mean(score[b]):+.4f} ({span(boot(score[a]) - boot(score[b]))})" if a in score and b in score else ""
     lines += ["", "| Words fitted (k): second beats first by | " + " | ".join(f"{a} → {b}".format(k="k") for a, b in grid) + " |",
@@ -282,17 +289,20 @@ def main():
         reads = (f"Read 3, mean of {most_read} threes: a held-out word is read {most_read} times over, each time after three other short "
                  f"words of the writer (the first three are the words of read 3), and the row is the mean of the {most_read} scores, which is "
                  f"what a three picked at random is worth; r threes pooled: the first r readings' predictions are averaged at every token and "
-                 f"the average is scored, which takes r passes of the model a token; fitted to those 3r: one vector fitted under the table "
+                 f"the average is scored, which takes r passes of the model a token; pooled by word: the readings' probabilities of the whole "
+                 f"word are averaged, which weights each reading at every token by how well it has predicted the word so far, for the same "
+                 f"passes; fitted to those 3r: one vector fitted under the table "
                  f"prior to the words of those r threes, scored with no earlier words" + fewer * (min(threes) < most_read) + ".")
+    turned = "; turned prior: the table prior's widths, on directions turned at random" * args.turn
     where = "the no-writer vector" if args.centre == "null" else "the mean of the trained writers' vectors, at the length the model gives it,"
     note = [f"Writers the checkpoint never saw; every row scores the same {args.scored} held-out words of each. Read k: k of the writer's other "
             f"words earlier in the row. Fitted k: one new writer vector fitted to k of the writer's other words by {args.steps} steps of Adam at "
             f"{args.rate:g} from the no-writer vector, every other weight frozen, then scored with no earlier words. Table prior: the same words, "
             f"but the vector is {where} plus the directions in which the {len(known):,} trained writers differ, each weight under a unit "
             f"Gaussian in units of their spread there" + f" times {args.spread:g}" * (args.spread != 1) + f", fitted by {args.prior_steps} steps "
-            f"of Adam at a rate falling from {args.prior_rate:g} to zero; round prior: the same total spread, equal in every direction. The words "
-            f"fitted for 1 and 3 are the words read. Another writer's: the mean over the words or vectors of {among - 1} other writers of the "
-            f"same file. Other writers' words: a vector fitted to {most} words spread evenly over the other writers of the same file. Distance: "
+            f"of Adam at a rate falling from {args.prior_rate:g} to zero; round prior: the same total spread, equal in every direction{turned}. "
+            f"The words fitted for 1 and 3 are the words read. Another writer's: the mean over the words or vectors of {among - 1} other writers "
+            f"of the same file. Other writers' words: a vector fitted to {most} words spread evenly over the other writers of the same file. Distance: "
             f"how far a fitted vector is from the no-writer vector, as the model sees both, in units of the trained writers' spread in each "
             f"direction; the trained writers' own vectors are {far(table[1:]):.1f} away.", reads,
             f"Nearest trained writer, by k: the vector, of the {len(known):,} trained, that gives the writer's k words the fewest "
