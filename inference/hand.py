@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import math
 import os
 import subprocess
 import sys
@@ -100,7 +101,7 @@ def trace_words(tracer, crops, h, n=8, enough=5, min_legibility=6):
     return words, len(good)
 
 
-def fit_style(pen, texts, points, steps=30, lr=0.3):
+def fit_style(pen, texts, points, steps=100, lr=0.2):
     cfg = P.ModelConfig(n_layer=pen.n_layer, n_head=pen.n_head, n_embd=pen.hd * pen.n_head, pen_pos_bands=pen.bands, pen_rotary=pen.pen_rotary,
                         n_sources=len(pen.writers), vocab_size=pen.BOS + 1, block_size=pen.block_size,
                         context_vocab_size=len(pen.w["ctx_emb.weight"]), context_block_size=len(pen.w["ctx_pos_emb.weight"]))
@@ -117,13 +118,18 @@ def fit_style(pen, texts, points, steps=30, lr=0.3):
     xy = model.pen_deltas[X].cumsum(1)
     rotary = P.pen_rotary_tables(torch.arange(n), xy, pen.hd) if pen.pen_rotary else P.rotary_tables(n, pen.hd, "cpu")
     x, (c, mask) = model.embed(X, xy), model.encode_context(C)
-    v = model.source_emb.weight[0].clone().requires_grad_(True)
-    opt = torch.optim.Adam([v], lr=lr)
+    table = P.rms_norm(model.source_emb.weight)
+    spread = torch.linalg.svd(table[1:] - table[1:].mean(0), full_matrices=False)
+    spread = spread.S[:, None] / max(len(table) - 2, 1) ** 0.5 * spread.Vh
+    z = torch.zeros(len(spread), requires_grad=True)
+    opt = torch.optim.Adam([z], lr=lr)
     for step in range(steps + 1):
+        v = table[0] + z @ spread
         logits = model.logits(x, torch.cat([P.rms_norm(v).expand(len(X), 1, -1), c[:, 1:]], 1), mask, rotary)
         if step < steps:
+            opt.param_groups[0]["lr"] = lr * (1 + math.cos(math.pi * step / steps)) / 2
             opt.zero_grad()
-            F.cross_entropy(logits.transpose(1, 2), Y, ignore_index=P.IGNORE_INDEX).backward()
+            (F.cross_entropy(logits.transpose(1, 2), Y, ignore_index=P.IGNORE_INDEX, reduction="sum") + z.square().sum() / 2).backward()
             opt.step()
     logits = logits.detach()[Y != P.IGNORE_INDEX]
     logp = F.log_softmax(logits, -1)
