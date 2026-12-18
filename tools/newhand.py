@@ -302,9 +302,9 @@ def main():
             f"Gaussian in units of their spread there" + f" times {args.spread:g}" * (args.spread != 1) + f", fitted by {args.prior_steps} steps "
             f"of Adam at a rate falling from {args.prior_rate:g} to zero; round prior: the same total spread, equal in every direction{turned}. "
             f"The words fitted for 1 and 3 are the words read. Another writer's: the mean over the words or vectors of {among - 1} other writers "
-            f"of the same file. Other writers' words: a vector fitted to {most} words spread evenly over the other writers of the same file. Distance: "
-            f"how far a fitted vector is from the no-writer vector, as the model sees both, in units of the trained writers' spread in each "
-            f"direction; the trained writers' own vectors are {far(table[1:]):.1f} away.", reads,
+            f"of the same file. Other writers' words: a vector fitted to {most} words spread evenly over the other writers of the same file. "
+            f"Distance: how far a fitted vector is from the no-writer vector, as the model sees both, in units of the trained writers' spread in "
+            f"each direction; the trained writers' own vectors are {far(table[1:]):.1f} away.", reads,
             f"Nearest trained writer, by k: the vector, of the {len(known):,} trained, that gives the writer's k words the fewest "
             f"nats; in hindsight: the one that gives the held-out words themselves the fewest." * args.lookup,
             f"Style rank: where a writer's own words or vector stand, on the writer's {args.scored} held-out words taken together, among those "
