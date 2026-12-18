@@ -293,13 +293,17 @@ class FlatTransformer(nn.Module):
                     loss = loss + self.cfg.ahead_weight / len(self.ahead) * price(bounded(head, h[:, :-k - 1]), targets[:, k + 1:])
         return logits, loss
 
-    def forward(self, idx, context, targets=None, source=None):
+    def _forward(self, run, idx, context, targets):
+        # The loader trims tokens and targets but leaves context at the full row width.
         context = context[:, :idx.size(1)]
-        return self.run(idx, context, targets, self.masks(idx, context))
+        return run(idx, context, targets, self.masks(idx, context))
+
+    def forward(self, idx, context, targets=None, source=None):
+        return self._forward(self.run, idx, context, targets)
 
     def compiled(self, mode=None):
         run = torch.compile(self.run, mode=mode)
-        return lambda idx, context, targets=None, source=None: run(idx, context, targets, self.masks(idx, context))
+        return lambda idx, context, targets=None, source=None: self._forward(run, idx, context, targets)
 
     @torch.inference_mode()
     def generate(self, idx, context, max_new_tokens, temperature=1.0, top_k=None, do_sample=True, end_token=None, pad_token=None,

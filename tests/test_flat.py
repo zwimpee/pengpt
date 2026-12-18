@@ -83,6 +83,22 @@ def test_the_block_table_for_flex_agrees_with_the_rule_token_by_token(data, look
             assert (full | listed | ~tiles.any(-1).any(2)).all() and not (full & listed).any()
 
 
+def test_compiled_wrapper_trims_context_before_building_masks(data, monkeypatch):
+    dataset, _, st = data
+    doc = dataset.document([("bee", st.encode_word(dataset.bank_points[0]))])
+    X, C, Y, W = (t[None] for t in dataset.row([(doc, 0)], 512))
+    n = 64 * ((len(doc[0]) + 63) // 64)
+    assert n < C.size(1)
+    model = model_of(data, lookback="0,40").eval()
+    # Mask construction takes place outside the compiled function.
+    monkeypatch.setattr(torch, "compile", lambda fn, mode: fn)
+    with torch.no_grad():
+        expected = model(X[:, :n], C[:, :n], Y[:, :n], W)
+        actual = model.compiled()(X[:, :n], C, Y[:, :n], W)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want)
+
+
 def test_flex_attention_gives_the_dense_answer(data):
     from torch.nn.attention.flex_attention import flex_attention
     X, C, _, _ = data[0].batch(range(2))
