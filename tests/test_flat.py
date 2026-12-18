@@ -203,18 +203,35 @@ def test_flat_preset_is_opt_in(monkeypatch):
         parse("timing", argv=["--preset", "stream"])
 
 
-def test_old_checkpoint_keeps_its_dataset_and_logits(data, tmp_path):
+def test_only_the_input_vocabulary_includes_prompts(data):
+    model = model_of(data, ahead=2).eval()
+    X, C, Y, _ = data[0].batch([1])
+    V = data[2].vocab_size
+    assert V <= X.max() < model.tok_emb.num_embeddings
+    assert all(head.out_features == V for head in (model.head, *model.ahead))
+    with torch.no_grad():
+        logits, loss = model(X, C, Y)
+    assert logits.size(-1) == V
+    expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), Y.flatten(), ignore_index=IGNORE_INDEX)
+    torch.testing.assert_close(loss, expected)
+
+
+@pytest.mark.parametrize("arch", ["stream", "flat"])
+def test_old_checkpoint_keeps_its_dataset_and_logits(data, tmp_path, arch):
     from dataclasses import asdict
+    from flat import EXTRA, FlatTransformer
     from pengpt import load_for_sampling, save_checkpoint
     dataset, _, st = data
-    model = model_of(data).eval()
+    model = FlatTransformer(fit(ModelConfig(n_layer=1, n_embd=32, ahead=1), dataset), st.vocab_size + EXTRA).eval()
     cfg = asdict(dataset.cfg)
-    cfg["stream"] = cfg.pop("flat")
-    model.cfg.arch = "stream"
+    if arch == "stream":
+        cfg["stream"] = cfg.pop("flat")
+        model.cfg.arch = "stream"
     path = tmp_path / "old.pt"
     save_checkpoint(path, model, cfg, st.merges, sources=dataset.sources)
     loaded, restored, config, _ = load_for_sampling(path)
     assert config.flat and loaded.cfg.arch == "flat" and type(restored) is type(dataset)
+    assert loaded.ahead[0].out_features == model.head.out_features == st.vocab_size + EXTRA
     X, C, _, _ = dataset.batch([1])
     with torch.no_grad():
         assert torch.equal(loaded.eval()(X, C)[0], model(X, C)[0])

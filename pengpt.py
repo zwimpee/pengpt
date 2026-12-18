@@ -1195,13 +1195,14 @@ class Muon(torch.optim.Optimizer):
                 p.add_(u.to(p.dtype), alpha=-lr)
 
 
-def build(cfg):
+def build(cfg, checkpoint=None):
     if cfg.arch == "graves":
         from graves import GravesLSTM
         return GravesLSTM(cfg)
     if cfg.arch == "flat":
         from flat import FlatTransformer
-        return FlatTransformer(cfg)
+        outputs = checkpoint["model"]["head.weight"].size(0) if checkpoint else cfg.vocab_size
+        return FlatTransformer(cfg, outputs)
     return PenTransformer(cfg)
 
 
@@ -1276,7 +1277,7 @@ def read_checkpoint(path, device="cpu"):
 
 def load_checkpoint(path, device="cpu"):
     checkpoint = read_checkpoint(path, device)
-    model = build(checkpoint["model_config"])
+    model = build(checkpoint["model_config"], checkpoint)
     model.load_state_dict(checkpoint["model"])
     return model.to(device), checkpoint
 
@@ -1701,7 +1702,7 @@ def train(data_cfg, model_cfg, train_cfg):
 
     source_id(train_dataset, train_cfg.showcase_source)
 
-    model = build(fit(model_cfg, train_dataset)).to(device)
+    model = build(fit(model_cfg, train_dataset), ckpt).to(device)
     attach_pen_deltas(model, stroke_tok)
     optimizers = make_optimizers(model, train_cfg)
     torch.manual_seed(data_cfg.seed + train_cfg.train_seed + RANK)

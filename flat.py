@@ -204,7 +204,7 @@ class FlatBlock(nn.Module):
 
 
 class FlatTransformer(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, outputs=None):
         super().__init__()
         assert cfg.vocab_size > 0, "fill in the derived ModelConfig fields first"
         self.cfg, self.n_ink, self.BOS = cfg, cfg.vocab_size, cfg.vocab_size - 1
@@ -218,8 +218,11 @@ class FlatTransformer(nn.Module):
         self.blocks = nn.ModuleList(FlatBlock(cfg, (i + 1) / cfg.n_layer) for i in range(cfg.n_layer))
         self.resid_scale = nn.Parameter(torch.ones(cfg.n_layer))
         self.x0_scale = nn.Parameter(torch.zeros(cfg.n_layer))
-        self.head = nn.Linear(cfg.n_embd, self.n_vocab, bias=False)
-        self.ahead = nn.ModuleList(nn.Linear(cfg.n_embd, self.n_vocab, bias=False) for _ in range(cfg.ahead))
+        outputs = self.n_ink if outputs is None else outputs
+        if outputs not in (self.n_ink, self.n_vocab):
+            raise ValueError(f"expected {self.n_ink} or {self.n_vocab} output classes, got {outputs}")
+        self.head = nn.Linear(cfg.n_embd, outputs, bias=False)
+        self.ahead = nn.ModuleList(nn.Linear(cfg.n_embd, outputs, bias=False) for _ in range(cfg.ahead))
         self.register_buffer("pen_deltas", torch.zeros(cfg.vocab_size, 2, dtype=torch.long))
         self.init_weights()
         print(f"FlatTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
@@ -296,7 +299,6 @@ class FlatTransformer(nn.Module):
         return logits, loss
 
     def _forward(self, run, idx, context, targets):
-        # The loader trims tokens and targets but leaves context at the full row width.
         context = context[:, :idx.size(1)]
         return run(idx, context, targets, self.masks(idx, context))
 
