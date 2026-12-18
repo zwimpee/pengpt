@@ -203,7 +203,8 @@ def main():
               for name, v in score.items()]
     pairs = [("fitted 3", "read 3"), ("fitted 1", "fitted 1, table prior"), ("fitted 3", "fitted 3, table prior"),
              ("fitted 8", "fitted 8, table prior"), (f"fitted {most}", best), ("fitted 3, round prior", "fitted 3, table prior"),
-             ("fitted 3, table prior", "read 3"), ("read 3", "fitted 3, table prior + read 3"), ("read 3", f"fitted {most}"), ("read 3", best),
+             ("fitted 3, table prior", "read 3"), ("read 3", "fitted 3, table prior + read 3"), ("read 3", "fitted 8, table prior"),
+             ("read 3", f"fitted {most}"), ("read 3", best),
              ("read 3", best + " + read 3"), (best, best + " + read 3"), (f"fitted {most}, {most} other writers", f"fitted {most}")]
     lines += ["", "| Second beats first by | Nats a pen move | 95% of writer resamples |", "|---|---|---|"]
     lines += [f"| {a} → {b} | {mean(score[a]) - mean(score[b]):+.4f} | {span(boot(score[a]) - boot(score[b]))} |"
@@ -269,7 +270,8 @@ def main():
         ink(model, ds, {w: people[w] for w in pick}, texts, bank, encode,
             {f"a writer vector fitted to {few} of their words": vectors[few],
              f"the same {few}, the writer table as prior": vectors[few, "table prior"],
-             f"a writer vector fitted to {most} of their words": vectors[most]}, os.path.join(args.out, "newhand_ink.png"), args.seed)
+             f"a writer vector fitted to {most} of their words, the same prior": vectors[most, "table prior"]},
+            os.path.join(args.out, "newhand_ink.png"), args.seed)
     print(text)
 
 
