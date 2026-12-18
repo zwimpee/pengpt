@@ -315,7 +315,7 @@ def main():
               for name, pick in [(f"is among the {most} words fitted", met), ("is not among them", ~met)] if pick.any()]
     reads = ""
     if counts:
-        fewer = f" ({sum(t < most_read for t in threes)} writers have fewer short words and use fewer threes, {min(threes)} at the least)"
+        fewer = f" ({sum(t < most_read for t in threes)} of the writers have fewer short words and use fewer threes, {min(threes)} at the least)"
         reads = (f"Read 3, mean of {most_read} threes: a held-out word is read {most_read} times over, each time after three other short "
                  f"words of the writer (the first three are the words of read 3), and the row is the mean of the {most_read} scores, which is "
                  f"what a three picked at random is worth; r threes pooled: the first r readings' predictions are averaged at every token and "

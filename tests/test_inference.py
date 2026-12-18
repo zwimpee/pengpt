@@ -141,6 +141,8 @@ def test_fit_style_lowers_the_loss_and_the_pen_writes_with_the_vector(tmp_path):
     word = np.array([[0, 0, 1], [0.1, 0, 1], [0.1, -0.1, 1], [0.1, -0.1, 0], [0.2, 0, 1], [0.3, 0.06, 1], [0.3, 0.06, 0]], float)
     style, temperature = hand.fit_style(pen, ["ab", "ba"], [word, word * [1, 0.5, 1]], steps=5)
     assert style.shape == (32,) and not np.allclose(style, pen.w["writer_emb.weight"][0]) and 0.05 <= temperature <= 1.5
+    under_prior, temperature = hand.fit_style(pen, ["ab", "ba"], [word, word * [1, 0.5, 1]], steps=5, prior=True)
+    assert under_prior.shape == (32,) and not np.allclose(under_prior, style) and 0.05 <= temperature <= 1.5
     assert [t.tolist() for t in pen.tokens("ab", pen.w["writer_emb.weight"][2])] == [t.tolist() for t in pen.tokens("ab", "bo")]
 
 
