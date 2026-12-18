@@ -4,7 +4,7 @@ import torch
 
 from pengpt import (IGNORE_INDEX, DataConfig, ModelConfig, SampleParams, TrainConfig, attach_pen_deltas, build, create_datasets, evaluate,
                     fit, make_optimizers, style_rank, text_rank, train, unseen_score, write_paragraph)
-from stream import BLOCK, PATCH, dense_mask, flex_mask
+from flat import BLOCK, PATCH, dense_mask, flex_mask
 from strokes import save_strokes
 
 
@@ -20,7 +20,7 @@ def data(tmp_path_factory):
     texts = ["acorn", "bee", "cave", "noon", "rose", "sun", "wax", "zen"]
     save_strokes([{"id": f"w{k % 25}/{k}", "label": texts[k % 8], "writer": f"w{k % 25}", "strokes": scrawl(rng)} for k in range(400)],
                  path, 2e-3, "words")
-    cfg = DataConfig(dataset=path, stream=True, grid=0.02, n_merges=16, max_words=12, max_seq_length=512, label_drop=0.2, holdout=0)
+    cfg = DataConfig(dataset=path, flat=True, grid=0.02, n_merges=16, max_words=12, max_seq_length=512, label_drop=0.2, holdout=0)
     return create_datasets(cfg)
 
 
@@ -161,6 +161,37 @@ def test_every_extra_trains_and_every_weight_gets_a_gradient(data):
     assert len(rates) == len(list(model.parameters())) and rates[id(model.head.weight)] == TrainConfig().learning_rate / 2
 
 
+def test_flat_preset_is_opt_in(monkeypatch):
+    import pengpt as P
+    from tools.saturate import parse
+    seen = []
+    monkeypatch.setattr(P, "train_command", lambda args: seen.append(P.configs_from_args(args)))
+    P.main(["train", "--preset", "cursive"])
+    P.main(["train", "--preset", "flat"])
+    assert not seen[0][0].flat and seen[0][1].arch == "pen"
+    assert seen[1][0].flat and seen[1][2].out_dir == "out/flat"
+    assert parse("timing", argv=["--preset", "flat"])[1:] == seen[1]
+    with pytest.raises(SystemExit):
+        parse("timing", argv=["--preset", "stream"])
+
+
+def test_old_checkpoint_keeps_its_dataset_and_logits(data, tmp_path):
+    from dataclasses import asdict
+    from pengpt import load_for_sampling, save_checkpoint
+    dataset, _, st = data
+    model = model_of(data).eval()
+    cfg = asdict(dataset.cfg)
+    cfg["stream"] = cfg.pop("flat")
+    model.cfg.arch = "stream"
+    path = tmp_path / "old.pt"
+    save_checkpoint(path, model, cfg, st.merges, sources=dataset.sources)
+    loaded, restored, config, _ = load_for_sampling(path)
+    assert config.flat and loaded.cfg.arch == "flat" and type(restored) is type(dataset)
+    X, C, _, _ = dataset.batch([1])
+    with torch.no_grad():
+        assert torch.equal(loaded.eval()(X, C)[0], model(X, C)[0])
+
+
 def test_it_trains_scores_and_writes(data, tmp_path):
     cfg = DataConfig(**{**data[0].cfg.__dict__, "holdout": 5})
     train(cfg, ModelConfig(n_layer=2, n_embd=32, n_head=2, pen_rotary=True, lookback="64,0"),
@@ -168,7 +199,7 @@ def test_it_trains_scores_and_writes(data, tmp_path):
     from pengpt import load_for_sampling
     model, dataset, _, ckpt = load_for_sampling(str(tmp_path / "best.pt"))
     words = write_paragraph(model, dataset, "bee sun rose", SampleParams(max_tokens=40))
-    assert len(words) == 3 and ckpt["data_config"]["stream"]
+    assert len(words) == 3 and ckpt["data_config"]["flat"]
     _, test, _ = create_datasets(cfg, ckpt["merges"], ckpt["sources"])
     unseen = next(iter(test.unseen.values()))
     assert all(np.isfinite(unseen_score(model, unseen, "cpu"))) and np.isfinite(evaluate(model, test, "cpu")).all()

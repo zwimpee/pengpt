@@ -52,7 +52,7 @@ class DataConfig:
     vec_two: float = 0.4
     vec_pair: float = 0.3
     vec_kind: float = 0.85
-    stream: bool = False
+    flat: bool = False
     seed: int = 1337
 
 
@@ -659,9 +659,9 @@ class PenDataset:
 
 
 def dataset_class(cfg):
-    if cfg.stream:
-        from stream import StreamDataset
-        return StreamDataset
+    if cfg.flat:
+        from flat import FlatDataset
+        return FlatDataset
     return PenDataset
 
 
@@ -862,7 +862,7 @@ def create_datasets(cfg, merges=None, sources=None):
 def fit(model_cfg, dataset):
     model_cfg.n_sources, model_cfg.vocab_size = len(dataset.sources), dataset.stroke_tok.vocab_size
     model_cfg.block_size = dataset.cfg.max_seq_length
-    model_cfg.arch = "stream" if dataset.cfg.stream else model_cfg.arch
+    model_cfg.arch = "flat" if dataset.cfg.flat else model_cfg.arch
     for name, value in dataset.told.model_fields().items():
         setattr(model_cfg, name, value)
     return model_cfg
@@ -1199,9 +1199,9 @@ def build(cfg):
     if cfg.arch == "graves":
         from graves import GravesLSTM
         return GravesLSTM(cfg)
-    if cfg.arch == "stream":
-        from stream import StreamTransformer
-        return StreamTransformer(cfg)
+    if cfg.arch == "flat":
+        from flat import FlatTransformer
+        return FlatTransformer(cfg)
     return PenTransformer(cfg)
 
 
@@ -1256,12 +1256,14 @@ def save_checkpoint(path, model, data_config, merges=None, optimizers=None,
     torch.save(checkpoint, path)
 
 
-OLD_NAMES = {"n_writers": "n_sources", "writer_dropout": "source_dropout", "scale_jitter": "stretch", "shear_max": "shear"}
+OLD_NAMES = {"n_writers": "n_sources", "writer_dropout": "source_dropout", "scale_jitter": "stretch", "shear_max": "shear", "stream": "flat"}
 
 
 def read_checkpoint(path, device="cpu"):
     checkpoint = torch.load(path, map_location=device, weights_only=True)
     saved = {OLD_NAMES.get(k, k): v for k, v in checkpoint["model_config"].items()}
+    if saved.get("arch") == "stream":
+        saved["arch"] = "flat"
     assert not saved.get("pen_pos_word") and not saved.get("vision"), f"{path} uses an option this code no longer has"
     assert saved.get("context_slots") or not saved.get("context_dim"), \
         f"{path} is told CLIP vectors, which this code no longer reads"
@@ -1503,8 +1505,8 @@ def style_rank(model, dataset, device, n=16, prime=3, targets=200):
 
 @torch.inference_mode()
 def text_rank(model, dataset, device, n=16):
-    if dataset.cfg.stream:
-        from stream import text_rank
+    if dataset.cfg.flat:
+        from flat import text_rank
         return text_rank(model, dataset, device, n)
     X, C, Y, W = (t.to(device) for t in trim(dataset.batch(range(n)), dataset.stroke_tok.PAD))
     model.eval()

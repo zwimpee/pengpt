@@ -19,7 +19,7 @@ import pengpt as P
 def parse(description, more=lambda p: None, argv=None):
     import utils
     p = argparse.ArgumentParser(description=description)
-    p.add_argument("--preset", type=str, default="", help="a recipe from utils.PRESETS; explicit flags override it")
+    p.add_argument("--preset", type=str, choices=utils.PRESETS, default="", help="a recipe from utils.PRESETS; explicit flags override it")
     P.add_config_args(p)
     more(p)
     p.set_defaults(**utils.PRESETS.get(p.parse_known_args(argv)[0].preset, {}))
@@ -174,8 +174,8 @@ def main(argv=None):
     def more(p):
         p.add_argument("--rows", type=str, default="", help="batch sizes to try, smallest first; stops at the first that runs out of memory "
                                                             "or adds under 5%%. Default: the batch size, twice and four times it")
-        p.add_argument("--lengths", type=str, default="", help="row lengths to try (the stream model only)")
-        p.add_argument("--attention", type=str, default="flex,dense", help="the stream model only")
+        p.add_argument("--lengths", type=str, default="", help="row lengths to try (the flat model only)")
+        p.add_argument("--attention", type=str, default="flex,dense", help="the flat model only")
         p.add_argument("--precision", type=str, default="mixed,full", help="mixed is bf16 in the model and in Muon; full is float32 in both")
         p.add_argument("--workers", type=str, default="", help="loader processes to try; default 1 and the number of CPUs")
         p.add_argument("--echoes", type=str, default="0,64", help="replay buffers to try, in batches; 0 is none")
@@ -190,24 +190,24 @@ def main(argv=None):
     torch.set_float32_matmul_precision("high")
     os.makedirs(args.out, exist_ok=True)
     numbers = lambda text, default: [int(v) for v in text.split(",")] if text else default
-    stream, cuda = data_cfg.stream, device == "cuda"
+    flat, cuda = data_cfg.flat, device == "cuda"
     rows = numbers(args.rows, [train_cfg.batch_size * k for k in (1, 2, 4)])
-    lengths = numbers(args.lengths, [data_cfg.max_seq_length]) if stream else [data_cfg.max_seq_length]
-    kinds = [(a == "flex", p == "mixed") for a in (args.attention.split(",") if stream and cuda else ["flash"])
+    lengths = numbers(args.lengths, [data_cfg.max_seq_length]) if flat else [data_cfg.max_seq_length]
+    kinds = [(a == "flex", p == "mixed") for a in (args.attention.split(",") if flat and cuda else ["flash"])
              for p in (args.precision.split(",") if cuda else ["full"])]
     data = P.create_datasets(data_cfg)
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     workers, echoes = numbers(args.workers, sorted({1, cpus})), numbers(args.echoes, [0])
     if args.quick:
-        rows, lengths, kinds = [train_cfg.batch_size], [data_cfg.max_seq_length], [(model_cfg.flex and stream, train_cfg.mixed and cuda)]
+        rows, lengths, kinds = [train_cfg.batch_size], [data_cfg.max_seq_length], [(model_cfg.flex and flat, train_cfg.mixed and cuda)]
         workers, echoes = [train_cfg.loader_workers], [train_cfg.echo]
     name = torch.cuda.get_device_name(0) if cuda else device
-    print(f"{name}, {cpus} CPUs, torch {torch.__version__}; {'stream' if stream else model_cfg.arch} model, {model_cfg.n_layer} layers, "
+    print(f"{name}, {cpus} CPUs, torch {torch.__version__}; {'flat' if flat else model_cfg.arch} model, {model_cfg.n_layer} layers, "
           f"{model_cfg.n_embd} wide", flush=True)
     arms, best = [], None
 
     def run(kind, length, flex, mixed, n, rig=None, workers=0, echo=0):
-        label = f"{'flex' if flex else 'dense' if stream else 'flash'}, {'bf16' if mixed else 'float32'}, {n} x {length}"
+        label = f"{'flex' if flex else 'dense' if flat else 'flash'}, {'bf16' if mixed else 'float32'}, {n} x {length}"
         label = f"{kind}: {label}" + (f", {workers} workers" + (f", replay {echo}" if echo else "") if workers else "")
         arm = dict(name=label, kind=kind, rows=n, length=length, flex=flex, mixed=mixed, workers=workers, echo=echo)
         try:
@@ -269,12 +269,12 @@ def main(argv=None):
         chosen = max(plain or fed, key=lambda a: a["tokens_s"])
         pick.update(loader_workers=chosen["workers"], echo=chosen["echo"], tokens_s=chosen["tokens_s"], aimed_s=chosen["aimed_s"],
                     rows_s=chosen["rows_s"], ms_step=chosen["ms_step"], wait=chosen["wait"])
-        print(f"\npick: batch {pick['batch_size']} x {pick['max_seq_length']}, {'flex' if pick['flex'] else 'dense' if stream else 'flash'} attention, "
+        print(f"\npick: batch {pick['batch_size']} x {pick['max_seq_length']}, {'flex' if pick['flex'] else 'dense' if flat else 'flash'} attention, "
               f"{'bf16' if pick['mixed'] else 'float32'}, {pick['loader_workers']} loader workers, replay {pick['echo']}: "
               f"{pick['tokens_s'] / 1e3:,.0f}k tokens/s, {100 * pick['tokens_s'] / pick['ceiling']:.0f}% of what the GPU can take")
     json.dump(dict(machine=dict(gpu=name, cpus=cpus, torch=torch.__version__), arms=arms, pick=pick), open(os.path.join(args.out, "saturate.json"), "w"),
               indent=1)
-    plot(arms, os.path.join(args.out, "saturate.png"), f"{name}, {cpus} CPUs: {'stream' if stream else model_cfg.arch} model, "
+    plot(arms, os.path.join(args.out, "saturate.png"), f"{name}, {cpus} CPUs: {'flat' if flat else model_cfg.arch} model, "
                                                        f"{model_cfg.n_layer} layers, {model_cfg.n_embd} wide")
     print(f"-> {args.out}/saturate.json, {args.out}/saturate.png")
 

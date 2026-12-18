@@ -54,7 +54,7 @@ def flex_mask(facts, lookback=0):
     return BlockMask.from_kv_blocks(count(some), where(some), count(full), where(full), BLOCK_SIZE=BLOCK, mask_mod=rule)
 
 
-class StreamDataset(PenDataset):
+class FlatDataset(PenDataset):
     eval_rows = 16
 
     def __init__(self, *args, **kwargs):
@@ -149,7 +149,7 @@ class StreamDataset(PenDataset):
         return self.row([(made, 0)], length) if len(made[0]) <= length + 1 else None
 
 
-class StreamAttention(nn.Module):
+class FlatAttention(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         assert cfg.n_embd % cfg.n_head == 0
@@ -175,10 +175,10 @@ class StreamAttention(nn.Module):
         return self.proj(_merge_heads(y))
 
 
-class StreamBlock(nn.Module):
+class FlatBlock(nn.Module):
     def __init__(self, cfg, depth):
         super().__init__()
-        self.attn = StreamAttention(cfg)
+        self.attn = FlatAttention(cfg)
         self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
         self.fc_out = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
         if cfg.told_mlp > 0:
@@ -201,7 +201,7 @@ class StreamBlock(nn.Module):
         return x + self.drop(y)
 
 
-class StreamTransformer(nn.Module):
+class FlatTransformer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         assert cfg.vocab_size > 0, "fill in the derived ModelConfig fields first"
@@ -213,14 +213,14 @@ class StreamTransformer(nn.Module):
         self.source_emb = nn.Embedding(max(1, cfg.n_sources), cfg.n_embd)
         if cfg.pen_pos_bands > 0:
             self.pen_pos_proj = nn.Linear(4 * cfg.pen_pos_bands, cfg.n_embd, bias=False)
-        self.blocks = nn.ModuleList(StreamBlock(cfg, (i + 1) / cfg.n_layer) for i in range(cfg.n_layer))
+        self.blocks = nn.ModuleList(FlatBlock(cfg, (i + 1) / cfg.n_layer) for i in range(cfg.n_layer))
         self.resid_scale = nn.Parameter(torch.ones(cfg.n_layer))
         self.x0_scale = nn.Parameter(torch.zeros(cfg.n_layer))
         self.head = nn.Linear(cfg.n_embd, self.n_vocab, bias=False)
         self.ahead = nn.ModuleList(nn.Linear(cfg.n_embd, self.n_vocab, bias=False) for _ in range(cfg.ahead))
         self.register_buffer("pen_deltas", torch.zeros(cfg.vocab_size, 2, dtype=torch.long))
         self.init_weights()
-        print(f"StreamTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
+        print(f"FlatTransformer parameters: {sum(p.numel() for p in self.parameters()):,}")
 
     @torch.no_grad()
     def init_weights(self):
