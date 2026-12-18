@@ -1156,10 +1156,14 @@ POLAR_EXPRESS = [
 ]
 
 
+def has_bf16(device):
+    return str(device).startswith("cuda") and torch.cuda.get_device_capability(device)[0] >= 8
+
+
 def orthogonalize(G, half=True):
     if G.size(-2) > G.size(-1):
         return orthogonalize(G.mT, half).mT
-    X = G.bfloat16() if half and G.is_cuda else G.float()
+    X = G.bfloat16() if half and has_bf16(G.device) else G.float()
     X = X / (X.norm(dim=(-2, -1), keepdim=True) * 1.01 + 1e-6)
     for a, b, c in POLAR_EXPRESS:
         A = X @ X.mT
@@ -1726,7 +1730,9 @@ def train(data_cfg, model_cfg, train_cfg):
     mode = "reduce-overhead" if train_cfg.graphs and device == "cuda" else None
     compiled = getattr(model, "compiled", lambda mode: torch.compile(model, mode=mode))
     step_model = compiled(mode) if train_cfg.compile and device != "cpu" else model
-    mixed = train_cfg.mixed and device == "cuda"
+    mixed = train_cfg.mixed and has_bf16(device)
+    if train_cfg.mixed and device == "cuda" and not mixed:
+        print(f"{torch.cuda.get_device_name()} has no bf16: training in float32")
     if WORLD > 1 and step_model is not model:
         warm(step_model, model, train_cfg.batch_size, device, mixed, train_cfg.batch_tokens)
     loss_sum, n_loss = torch.zeros((), device=device), 0

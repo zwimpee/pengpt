@@ -38,7 +38,7 @@ class Rig:
         P.attach_pen_deltas(self.model, self.tok)
         compiled = getattr(self.model, "compiled", lambda mode: torch.compile(self.model, mode=mode))
         self.step_model = compiled(None) if train_cfg.compile and device != "cpu" else self.model
-        self.mixed, self.echo = train_cfg.mixed and device == "cuda", None
+        self.mixed, self.echo = train_cfg.mixed and P.has_bf16(device), None
         self.fresh()
 
     def fresh(self, seed=None):
