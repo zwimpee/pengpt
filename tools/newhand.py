@@ -65,10 +65,11 @@ def cost(model, vectors, batches):
 def nearest(model, known, batches, n):
     total = torch.zeros(n, len(known), device=known.device)
     for x, c, mask, rotary, y, who in batches:
-        for j, v in enumerate(known):
-            logits = model.logits(x, torch.cat([v.expand(len(x), 1, -1), c], 1), mask, rotary)
-            each = F.cross_entropy(logits.transpose(1, 2).float(), y, ignore_index=P.IGNORE_INDEX, reduction="none").sum(1)
-            total[:, j].index_add_(0, who, each)
+        for some in torch.arange(len(known), device=known.device).split(max(1, 4096 // len(x))):
+            k, slot = len(some), known[some].repeat_interleave(len(x), 0)[:, None]
+            logits = model.logits(x.repeat(k, 1, 1), torch.cat([slot, c.repeat(k, 1, 1)], 1), mask.repeat(k, 1, 1, 1), rotary)
+            each = F.cross_entropy(logits.transpose(1, 2).float(), y.repeat(k, 1), ignore_index=P.IGNORE_INDEX, reduction="none").sum(1)
+            total.index_put_((who.repeat(k), some.repeat_interleave(len(x))), each, accumulate=True)
     return known[total.argmin(1)]
 
 
